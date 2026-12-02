@@ -15,6 +15,10 @@ pub const DEFAULT_MCP_BASE_RESTART_DELAY_MS: u64 = 1000; // Start with 1 second
 pub const DEFAULT_MCP_MAX_RESTART_DELAY_MS: u64 = 30000; // Cap at 30 seconds
 pub const DEFAULT_MCP_BACKOFF_MULTIPLIER: f64 = 2.0; // Double the delay each time
 
+// `aimlapi` is the hosted AI/ML API MCP server (streamable HTTP; OAuth sign-in,
+// or an `Authorization: Bearer <key>` header). Model search and account checks
+// are free; generation, chat, embeddings and tool runs are billed to the user's
+// AI/ML API account, so it ships inactive like the other third-party servers.
 pub const DEFAULT_MCP_CONFIG: &str = r#"{
   "mcpServers": {
     "Jan Browser MCP": {
@@ -58,6 +62,14 @@ pub const DEFAULT_MCP_CONFIG: &str = r#"{
     "sequential-thinking": {
       "command": "npx",
       "args": ["-y", "@modelcontextprotocol/server-sequential-thinking"],
+      "env": {},
+      "active": false
+    },
+    "aimlapi": {
+      "type": "http",
+      "url": "https://mcp.aimlapi.com/mcp",
+      "command": "",
+      "args": [],
       "env": {},
       "active": false
     }

@@ -260,7 +260,7 @@ mod tests {
             let parsed = extract_command_args(cfg)
                 .unwrap_or_else(|| panic!("default config server '{name}' should parse"));
             // command may be empty for HTTP transports
-            if name == "exa" {
+            if name == "exa" || name == "aimlapi" {
                 assert_eq!(parsed.transport_type.as_deref(), Some("http"));
                 assert!(parsed.url.is_some());
             } else {

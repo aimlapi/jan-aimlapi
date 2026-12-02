@@ -617,6 +617,19 @@ fn test_default_mcp_config_parses_as_valid_json() {
 }
 
 #[test]
+fn test_default_mcp_config_lists_aimlapi_as_an_inactive_remote_server() {
+    use super::constants::DEFAULT_MCP_CONFIG;
+    let value: serde_json::Value = serde_json::from_str(DEFAULT_MCP_CONFIG).unwrap();
+    let server = &value["mcpServers"]["aimlapi"];
+    assert_eq!(server["type"], "http");
+    assert_eq!(server["url"], "https://mcp.aimlapi.com/mcp");
+    // Paid tools: only on the user's choice, and no key or header is shipped.
+    assert_eq!(server["active"], false);
+    assert!(server.get("headers").is_none());
+    assert_eq!(server["env"], serde_json::json!({}));
+}
+
+#[test]
 fn test_default_mcp_config_servers_have_required_fields() {
     use super::constants::DEFAULT_MCP_CONFIG;
     let value: serde_json::Value = serde_json::from_str(DEFAULT_MCP_CONFIG).unwrap();
