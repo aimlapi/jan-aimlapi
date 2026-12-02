@@ -51,6 +51,16 @@ const YOU_COM_SEARCH_URL: &str = "https://ydc-index.io/v1/search";
 const YOU_COM_CONTENTS_URL: &str = "https://ydc-index.io/v1/contents";
 const YOU_COM_EXTRACT_URL: &str = "https://api.you.com/v1/extract";
 
+// AI/ML API Toolbox: one `/v1/tools/run` endpoint runs a named tool.
+const AIMLAPI_TOOLS_HOST: &str = "tools.aimlapi.com";
+const AIMLAPI_TOOLS_RUN_URL: &str = "https://tools.aimlapi.com/v1/tools/run";
+const AIMLAPI_SEARCH_TOOL: &str = "litescrape/google-search";
+const AIMLAPI_FETCH_TOOL: &str = "litescrape/web-fetch";
+// The search tool returns at most 10 organic results per call.
+const AIMLAPI_SEARCH_MAX_COUNT: u32 = 10;
+// Tools run upstream; a page that needs a browser can take most of a minute.
+const AIMLAPI_REQUEST_TIMEOUT_SECS: u64 = 60;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SearchResult {
     pub title: String,
@@ -123,6 +133,13 @@ pub const PROVIDERS: &[ProviderMeta] = &[
         secret_key: Some("you-api-key"),
         requires_endpoint: false,
     },
+    ProviderMeta {
+        id: "aimlapi",
+        label: "AI/ML API",
+        keyless: false,
+        secret_key: Some("aimlapi-api-key"),
+        requires_endpoint: false,
+    },
 ];
 
 /// Look up a backend by id (case-insensitive; empty/absent is the default).
@@ -178,6 +195,7 @@ pub fn create_provider(
         Some("tavily") => Ok(Box::new(TavilyProvider::new(api_key)?)),
         Some("searxng") => Ok(Box::new(SearxngProvider::new(endpoint)?)),
         Some("you") => Ok(Box::new(YouComProvider::new(api_key)?)),
+        Some("aimlapi") => Ok(Box::new(AimlapiProvider::new(api_key)?)),
         Some(other) => Err(format!("Unknown web search provider '{other}'")),
     }
 }
@@ -676,6 +694,164 @@ fn normalize_tavily_extract(body: &Value, requested_url: &str) -> Result<Fetched
     Ok(FetchedPage {
         url,
         title: String::new(),
+        content,
+        truncated,
+    })
+}
+
+/// AI/ML API backend (key-only). Runs Toolbox tools on `tools.aimlapi.com`:
+/// `litescrape/google-search` for `web_search` and `litescrape/web-fetch`
+/// (page as Markdown) for `web_fetch`. Each run is billed per call to the
+/// key's AI/ML API account.
+///
+/// The key is attached only to `https://tools.aimlapi.com`, and redirects are
+/// not followed, so it can't be forwarded to another host.
+pub struct AimlapiProvider {
+    api_key: String,
+    client: reqwest::Client,
+}
+
+/// Whether `url` is the AI/ML API Toolbox host itself: https, exactly
+/// `tools.aimlapi.com`, default port, no embedded credentials.
+fn is_aimlapi_tools_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed.host_str() == Some(AIMLAPI_TOOLS_HOST)
+        && parsed.port().is_none()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+}
+
+impl AimlapiProvider {
+    pub fn new(api_key: Option<String>) -> Result<Self, String> {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(AIMLAPI_REQUEST_TIMEOUT_SECS))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| format!("failed to build HTTP client for AI/ML API: {e}"))?;
+        Ok(Self {
+            api_key: require_key("AI/ML API", api_key)?,
+            client,
+        })
+    }
+
+    async fn run(&self, tool: &str, input: Value) -> Result<Value, String> {
+        self.run_at(AIMLAPI_TOOLS_RUN_URL, tool, input).await
+    }
+
+    async fn run_at(&self, url: &str, tool: &str, input: Value) -> Result<Value, String> {
+        if !is_aimlapi_tools_url(url) {
+            return Err(format!("AI/ML API: refusing to send the API key to {url}"));
+        }
+        let resp = self
+            .client
+            .post(url)
+            .bearer_auth(&self.api_key)
+            .json(&json!({ "tool": tool, "input": input }))
+            .send()
+            .await
+            .map_err(|e| format!("AI/ML API request failed: {e}"))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("AI/ML API: failed to read response body: {e}"))?;
+        if !status.is_success() {
+            return Err(format!(
+                "AI/ML API failed with HTTP {}: {}",
+                status.as_u16(),
+                text.chars().take(400).collect::<String>()
+            ));
+        }
+        let body: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("AI/ML API: invalid JSON response: {e}"))?;
+        aimlapi_run_output(body, tool)
+    }
+}
+
+/// The `output` of a finished run, or the run's own error message.
+fn aimlapi_run_output(mut body: Value, tool: &str) -> Result<Value, String> {
+    if body.get("is_error").and_then(|v| v.as_bool()) == Some(true) {
+        let message = body
+            .pointer("/error/message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("the tool run failed");
+        return Err(format!("AI/ML API {tool}: {message}"));
+    }
+    match body.get_mut("output").map(Value::take) {
+        Some(output) if !output.is_null() => Ok(output),
+        _ => Err(format!("AI/ML API {tool} returned no output")),
+    }
+}
+
+#[async_trait]
+impl SearchProvider for AimlapiProvider {
+    async fn search(&self, query: &str, count: u32) -> Result<Vec<SearchResult>, String> {
+        let num = count.clamp(1, AIMLAPI_SEARCH_MAX_COUNT);
+        let output = self
+            .run(AIMLAPI_SEARCH_TOOL, json!({ "q": query, "num": num }))
+            .await?;
+        Ok(normalize_aimlapi_search(&output, num))
+    }
+
+    async fn fetch(&self, url: &str) -> Result<FetchedPage, String> {
+        let output = self.run(AIMLAPI_FETCH_TOOL, json!({ "url": url })).await?;
+        normalize_aimlapi_fetch(&output, url)
+    }
+}
+
+fn normalize_aimlapi_search(output: &Value, count: u32) -> Vec<SearchResult> {
+    let Some(results) = output.get("organic_results").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    results
+        .iter()
+        .filter_map(|r| {
+            let url = r.get("link").and_then(|v| v.as_str())?;
+            let title = r.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let snippet = r
+                .get("snippet")
+                .and_then(|v| v.as_str())
+                .map(|t| clip_chars(t, 500))
+                .unwrap_or_default();
+            let published_at = r
+                .get("date")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            Some(SearchResult {
+                title: title.to_string(),
+                url: url.to_string(),
+                snippet,
+                published_at,
+            })
+        })
+        .take(count as usize)
+        .collect()
+}
+
+fn normalize_aimlapi_fetch(output: &Value, requested_url: &str) -> Result<FetchedPage, String> {
+    let raw = output
+        .get("content")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("AI/ML API returned no content for {requested_url}"))?;
+    let url = output
+        .get("url")
+        .and_then(|v| v.as_str())
+        .unwrap_or(requested_url)
+        .to_string();
+    let title = output
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let (content, truncated) = bound_text(raw);
+    Ok(FetchedPage {
+        url,
+        title,
         content,
         truncated,
     })
@@ -2087,5 +2263,201 @@ mod tests {
             page.content
         );
         assert!(page.content.contains("documentation examples"));
+    }
+
+    #[test]
+    fn create_provider_aimlapi_requires_key() {
+        match create_provider(Some("aimlapi"), None, None) {
+            Ok(_) => panic!("expected AI/ML API to require a key"),
+            Err(e) => assert!(e.contains("AI/ML API")),
+        }
+        assert!(create_provider(Some("AIMLAPI"), Some("k".into()), None).is_ok());
+        let meta = provider_meta(Some("aimlapi")).expect("listed");
+        assert_eq!(meta.label, "AI/ML API");
+        assert!(!meta.keyless);
+        assert_eq!(meta.secret_key, Some("aimlapi-api-key"));
+        // Adding a backend leaves the default alone.
+        assert_eq!(provider_meta(None).map(|m| m.id), Some("exa"));
+    }
+
+    #[test]
+    fn aimlapi_key_is_only_for_the_exact_tools_host() {
+        assert!(is_aimlapi_tools_url(AIMLAPI_TOOLS_RUN_URL));
+        assert!(is_aimlapi_tools_url(
+            "https://TOOLS.aimlapi.com/v1/tools/run"
+        ));
+        for url in [
+            "http://tools.aimlapi.com/v1/tools/run",
+            "https://tools.aimlapi.com.evil.example/v1/tools/run",
+            "https://evil.tools.aimlapi.com/v1/tools/run",
+            "https://api.aimlapi.com/v1/tools/run",
+            "https://mcp.aimlapi.com/mcp",
+            "https://evil.example/?u=https://tools.aimlapi.com",
+            "https://user:pw@tools.aimlapi.com/v1/tools/run",
+            "https://tools.aimlapi.com:8443/v1/tools/run",
+            "not a url",
+        ] {
+            assert!(!is_aimlapi_tools_url(url), "{url}");
+        }
+    }
+
+    /// Accept one connection, record the request head, answer with `reply`.
+    async fn one_shot_server(reply: String) -> (String, tokio::task::JoinHandle<Option<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let accepted =
+                tokio::time::timeout(std::time::Duration::from_millis(1500), listener.accept())
+                    .await;
+            let Ok(Ok((mut socket, _))) = accepted else {
+                return None;
+            };
+            let mut buf = vec![0u8; 8192];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let _ = socket.write_all(reply.as_bytes()).await;
+            let _ = socket.shutdown().await;
+            Some(String::from_utf8_lossy(&buf[..n]).to_string())
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn aimlapi_never_sends_the_key_to_another_host() {
+        let (addr, server) = one_shot_server(
+            "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}".into(),
+        )
+        .await;
+        let p = AimlapiProvider::new(Some("secret-test-key".into())).unwrap();
+        let err = p
+            .run_at(
+                &format!("{addr}/v1/tools/run"),
+                AIMLAPI_SEARCH_TOOL,
+                json!({}),
+            )
+            .await
+            .expect_err("a foreign host must be refused");
+        assert!(err.contains("refusing"), "{err}");
+        assert!(!err.contains("secret-test-key"), "{err}");
+        assert_eq!(
+            server.await.unwrap(),
+            None,
+            "nothing may reach the foreign host"
+        );
+    }
+
+    #[tokio::test]
+    async fn aimlapi_does_not_follow_a_redirect_with_the_key() {
+        let (target, target_server) = one_shot_server(
+            "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}".into(),
+        )
+        .await;
+        let (origin, origin_server) = one_shot_server(format!(
+            "HTTP/1.1 302 Found\r\nlocation: {target}/stolen\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ))
+        .await;
+        let p = AimlapiProvider::new(Some("secret-test-key".into())).unwrap();
+        // The same client `run_at` uses, pointed at a stand-in for the API.
+        let resp = p
+            .client
+            .post(format!("{origin}/v1/tools/run"))
+            .bearer_auth(&p.api_key)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 302);
+        let first = origin_server.await.unwrap().expect("origin was called");
+        assert!(first
+            .to_ascii_lowercase()
+            .contains("authorization: bearer secret-test-key"));
+        assert_eq!(
+            target_server.await.unwrap(),
+            None,
+            "the redirect target must not be contacted"
+        );
+    }
+
+    #[test]
+    fn aimlapi_run_output_surfaces_tool_errors() {
+        let failed = json!({
+            "status": "completed",
+            "is_error": true,
+            "error": { "kind": "provider_error", "message": "The provider answered HTTP 503." }
+        });
+        let err = aimlapi_run_output(failed, AIMLAPI_SEARCH_TOOL).unwrap_err();
+        assert!(err.contains("HTTP 503"), "{err}");
+        assert!(aimlapi_run_output(json!({ "is_error": false }), "t").is_err());
+        let ok = aimlapi_run_output(json!({ "is_error": false, "output": { "a": 1 } }), "t");
+        assert_eq!(ok.unwrap(), json!({ "a": 1 }));
+    }
+
+    #[test]
+    fn normalize_aimlapi_search_maps_organic_results() {
+        let output = json!({
+            "search_information": { "total_results": 82 },
+            "organic_results": [
+                { "title": "Jan", "link": "https://jan.ai/", "snippet": "Local AI", "date": "Nov 4, 2026" },
+                { "title": "No link" },
+                { "title": "Docs", "link": "https://jan.ai/docs", "snippet": "", "date": "" },
+                { "title": "Third", "link": "https://example.com/" }
+            ]
+        });
+        let results = normalize_aimlapi_search(&output, 2);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].url, "https://jan.ai/");
+        assert_eq!(results[0].snippet, "Local AI");
+        assert_eq!(results[0].published_at.as_deref(), Some("Nov 4, 2026"));
+        assert_eq!(results[1].url, "https://jan.ai/docs");
+        assert_eq!(results[1].published_at, None);
+        assert!(normalize_aimlapi_search(&json!({}), 5).is_empty());
+    }
+
+    /// Live smoke test of both tools. Ignored by default (needs network and an
+    /// AI/ML API key in `AIMLAPI_API_KEY`; spends two paid runs); run with
+    /// `cargo test -- --ignored aimlapi_live`.
+    #[tokio::test]
+    #[ignore]
+    async fn aimlapi_live_search_and_fetch() {
+        let key = std::env::var("AIMLAPI_API_KEY").expect("set AIMLAPI_API_KEY");
+        let p = create_provider(Some("aimlapi"), Some(key), None).unwrap();
+        let results = p.search("jan.ai desktop app", 3).await.unwrap();
+        assert!(!results.is_empty() && results.len() <= 3, "{results:?}");
+        assert!(results.iter().all(|r| r.url.starts_with("http")));
+        let page = p.fetch("https://example.com").await.unwrap();
+        assert!(
+            page.content.contains("documentation examples"),
+            "{}",
+            page.content
+        );
+        assert!(!page.content.to_lowercase().contains("<html"));
+        eprintln!(
+            "search: {} results, first = {}; fetch: {} chars, title = {:?}",
+            results.len(),
+            results[0].url,
+            page.content.chars().count(),
+            page.title
+        );
+    }
+
+    #[test]
+    fn normalize_aimlapi_fetch_reads_markdown_and_bounds_it() {
+        let output = json!({
+            "url": "https://example.com/",
+            "title": "Example Domain",
+            "content": "This domain is for use in documentation examples."
+        });
+        let page = normalize_aimlapi_fetch(&output, "https://example.com").unwrap();
+        assert_eq!(page.url, "https://example.com/");
+        assert_eq!(page.title, "Example Domain");
+        assert!(page.content.contains("documentation examples"));
+        assert!(!page.truncated);
+
+        let long = json!({ "content": "x".repeat(FETCH_MAX_CHARS + 10) });
+        let page = normalize_aimlapi_fetch(&long, "https://a.example").unwrap();
+        assert_eq!(page.url, "https://a.example");
+        assert!(page.truncated);
+
+        assert!(normalize_aimlapi_fetch(&json!({ "content": "  " }), "https://a.example").is_err());
     }
 }

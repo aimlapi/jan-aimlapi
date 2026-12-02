@@ -43,6 +43,13 @@ export const WEB_SEARCH_PROVIDERS: WebSearchProviderMeta[] = [
     secretKey: 'you-api-key',
     homepage: 'you.com',
   },
+  {
+    id: 'aimlapi',
+    label: 'AI/ML API',
+    keyless: false,
+    secretKey: 'aimlapi-api-key',
+    homepage: 'aimlapi.com',
+  },
 ]
 
 export const DEFAULT_SEARCH_PROVIDER = 'exa'
