@@ -113,6 +113,16 @@ const LLAMACPP: ProviderCaps = {
   maybe: new Set(),
 }
 
+/**
+ * AI/ML API serves many upstream model families behind one OpenAI-compatible
+ * endpoint: the OpenAI penalties pass through everywhere, the rest depends on
+ * the model.
+ */
+const AIMLAPI: ProviderCaps = {
+  supported: set('penalties'),
+  maybe: new Set(['top_k', 'min_p', 'repetition']),
+}
+
 const MLX: ProviderCaps = {
   supported: set('top_k', 'repetition'),
   maybe: new Set(),
@@ -159,6 +169,7 @@ const BUILTIN_CAPS: Record<string, ProviderCaps> = {
   huggingface: HUGGINGFACE,
   nvidia: NVIDIA,
   minimax: MINIMAX,
+  aimlapi: AIMLAPI,
   llamacpp: LLAMACPP,
   mlx: MLX,
 }

@@ -399,4 +399,63 @@ export const predefinedProviders = [
     ],
     models: [],
   },
+  {
+    active: true,
+    api_key: '',
+    base_url: 'https://api.aimlapi.com/v1',
+    explore_models_url: 'https://aimlapi.com/models',
+    provider: 'aimlapi',
+    settings: [
+      {
+        key: 'api-key',
+        title: 'API Key',
+        description:
+          "The AI/ML API uses API keys for authentication. Visit your [API Keys](https://aimlapi.com/app/keys) page to retrieve the API key you'll use in your requests.",
+        controller_type: 'input',
+        controller_props: {
+          placeholder: 'Insert API Key',
+          value: '',
+          type: 'password',
+          input_actions: ['unobscure', 'copy'],
+        },
+      },
+    ],
+    models: [
+      {
+        id: 'openai/gpt-5.4-mini',
+        name: 'GPT-5.4 Mini',
+        version: '1.0',
+        description: '',
+        capabilities: ['completion', 'tools', 'vision'],
+      },
+      {
+        id: 'google/gemini-3.8-flash',
+        name: 'Gemini 3.8 Flash',
+        version: '1.0',
+        description: '',
+        capabilities: ['completion', 'tools', 'vision'],
+      },
+      {
+        id: 'deepseek/deepseek-v4.1-flash',
+        name: 'DeepSeek V4.1 Flash',
+        version: '1.0',
+        description: '',
+        capabilities: ['completion', 'tools', 'vision'],
+      },
+      {
+        id: 'anthropic/claude-sonnet-5.5',
+        name: 'Claude Sonnet 5.5',
+        version: '1.0',
+        description: '',
+        capabilities: ['completion', 'tools', 'vision'],
+      },
+      {
+        id: 'moonshot/kimi-k3-1-pro',
+        name: 'Kimi K3.1 Pro',
+        version: '1.0',
+        description: '',
+        capabilities: ['completion', 'tools', 'vision'],
+      },
+    ],
+  },
 ]

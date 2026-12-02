@@ -39,6 +39,7 @@ describe('getProviderTitle', () => {
     expect(getProviderTitle('openrouter')).toBe('OpenRouter')
     expect(getProviderTitle('gemini')).toBe('Gemini')
     expect(getProviderTitle('nvidia')).toBe('NVIDIA NIM')
+    expect(getProviderTitle('aimlapi')).toBe('AI/ML API')
   })
 
   it('capitalizes first letter for unknown providers', () => {
